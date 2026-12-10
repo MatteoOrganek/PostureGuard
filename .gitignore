@@ -1,0 +1,4 @@
+/data/posture_correction_v4.v1i.folder/
+.venv/
+__pycache__/
+*.py[cod]

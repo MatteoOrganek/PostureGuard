@@ -1,0 +1,8 @@
+mediapipe==0.10.21
+protobuf>=4.25.3,<5
+opencv-python>=4.9
+Pillow>=10.0
+numpy>=1.26,<2
+pandas>=2.1
+scikit-learn==1.9.1
+joblib>=1.3

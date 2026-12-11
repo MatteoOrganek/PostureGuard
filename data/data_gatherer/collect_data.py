@@ -1,11 +1,12 @@
-"""PostureGuard bulk data collector.
+﻿"""PostureGuard bulk data collector.
 
 Saves as many labelled feature rows as possible and writes ONE csv per session
 (data/sessions/posture_<timestamp>.csv).
 
 Usage:  python collect_data.py [--camera 0] [--interval 0] [--settle 2] [--complexity 0]
-Keys:   g good | s slouching | f forward_head | u uneven_shoulders
-        press a label key to start recording, press it again (or space) to stop, q quits
+Keys:   G for good | S for slouching | F for forward head | U for uneven shoulders
+        Press a label key to start recording, press it again or the space bar to stop,
+        and press Q to quit.
 """
 import argparse
 import csv
@@ -14,8 +15,7 @@ import time
 import warnings
 from collections import Counter
 
-# silence the noisy mediapipe/tf logs. this HAS to run before mediapipe is imported,
-# and features.py imports it, so keep this block above the features import
+# Hide MediaPipe and TensorFlow messages first
 os.environ.setdefault("GLOG_minloglevel", "2")
 os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "3")
 warnings.filterwarnings("ignore", message=r".*GetPrototype.*")
@@ -29,25 +29,28 @@ except Exception:
 
 import cv2
 import mediapipe as mp
-from features import FEATURES, LM, extract_features  # same 14 features the app / trainers use
+from features import FEATURES, LM, extract_features  # Same 14 features as the app
 
 WIN = "PostureGuard - data collection"
-# session id = start time, also used in the csv filename
+# Session ID for the start time and CSV name
 SESSION = time.strftime("%Y%m%d-%H%M%S")
-# same keys as app.py's collect mode
+# Use the same keys as the main app
 LABEL_KEYS = {ord("g"): "good", ord("s"): "slouching", ord("f"): "forward_head",
               ord("u"): "uneven_shoulders"}
-# landmarks that extract_features needs to see, used for the min_vis column
+# Landmarks needed for the features
 KEY_LMS = (LM.NOSE, LM.LEFT_EAR, LM.RIGHT_EAR, LM.LEFT_SHOULDER, LM.RIGHT_SHOULDER)
 COLUMNS = FEATURES + ["label", "session", "segment", "frame", "t", "min_vis"]
-# landmark ids to draw + skeleton lines (copied from app.py)
+# Which landmarks and lines to draw
 UPPER = [0, 2, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
 LINKS = [(11, 12), (11, 13), (13, 15), (12, 14), (14, 16), (7, 8), (2, 5), (9, 10), (7, 11), (8, 12)]
 
 
 class SessionWriter:
-    """One csv per session. Created on the first row (no empty files if you quit without recording),
-    kept open for speed, flushed every `flush_every` rows so a crash loses at most ~1s of data."""
+    """Write one CSV per session.
+
+    The file starts on the first saved row. It flushes every so often
+    to avoid losing much data if the app crashes.
+    """
 
     def __init__(self, path, flush_every=30):
         self.path, self.flush_every = path, flush_every
@@ -57,7 +60,7 @@ class SessionWriter:
     def write(self, row):
         if self.f is None:
             os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
-            self.f = open(self.path, "x", newline="")  # 'x' = never overwrite an existing session
+            self.f = open(self.path, "x", newline="")  # Do not overwrite an old file
             self.w = csv.writer(self.f)
             self.w.writerow(COLUMNS)
         self.w.writerow(row)
@@ -70,12 +73,12 @@ class SessionWriter:
             self.f.close()
 
 
-# tiny helper to write text on the frame
+# Write text on the camera frame
 def put(img, text, org, scale=0.6, color=(255, 255, 255)):
     cv2.putText(img, text, org, cv2.FONT_HERSHEY_SIMPLEX, scale, color, 2 if scale > 0.7 else 1, cv2.LINE_AA)
 
 
-# skeleton on the preview (lines first so the dots end up on top)
+# Draw the skeleton on the preview
 def draw_upper(frame, lm, w, h):
     pt = lambda i: (int(lm[i].x * w), int(lm[i].y * h))
     ok = lambda i: lm[i].visibility > 0.5
@@ -95,7 +98,7 @@ def main():
                     help="min seconds between saved rows (0 = save every frame = max data)")
     ap.add_argument("--settle", type=float, default=2.0,
                     help="seconds to get back into position after a label key press before saving starts")
-    # default 0 matches app.py, so the training data comes from the same pose model the app runs live
+    # Match the app's default model setting
     ap.add_argument("--complexity", type=int, default=0, choices=[0, 1, 2], help="MediaPipe model size")
     a = ap.parse_args()
 
@@ -107,11 +110,11 @@ def main():
 
     path = os.path.join(a.out_dir, f"posture_{SESSION}.csv")
     writer = SessionWriter(path)
-    counts = Counter()  # rows saved per label this session
+    counts = Counter()  # Count rows for each label
 
     start = prev = time.time()
     frame_i, fps = 0, 0.0
-    rec_label, rec_start, rec_n = None, 0.0, 0  # current recording: label, when it began, rows in it
+    rec_label, rec_start, rec_n = None, 0.0, 0
     seg_n, segment, last_save = 0, "", 0.0
 
     print("COLLECT MODE: g/s/f/u start recording that label (press again or space to stop), q quits.")
@@ -128,11 +131,10 @@ def main():
             feats = extract_features(lms, w, h) if lms is not None else None
             now = time.time()
             frame_i += 1
-            fps = 0.9 * fps + 0.1 / max(now - prev, 1e-6)  # smoothed fps for the overlay
+            fps = 0.9 * fps + 0.1 / max(now - prev, 1e-6)  # Smooth FPS for the overlay
             prev = now
 
-            # after a key press there's a short settle window so the reach-for-the-keyboard
-            # frames don't end up labelled as the posture you're about to hold
+            # Let the user settle after pressing a key
             settling = rec_label is not None and now - rec_start < a.settle
 
             if rec_label and not settling and feats is not None and now - last_save >= a.interval:
@@ -143,7 +145,7 @@ def main():
                 rec_n += 1
                 last_save = now
 
-            # ---- preview ----
+            # Update the preview
             if lms is not None:
                 draw_upper(frame, lms, w, h)
             if rec_label is None:
@@ -164,14 +166,14 @@ def main():
             key = cv2.waitKey(1) & 0xFF
             if key == ord("q") or cv2.getWindowProperty(WIN, cv2.WND_PROP_VISIBLE) < 1:
                 break
-            if key == 32:  # space = stop recording
+            if key == 32:  # Space stops recording
                 rec_label = None
             elif key in LABEL_KEYS:
                 new = LABEL_KEYS[key]
                 if rec_label == new:
-                    rec_label = None  # same key again = stop
+                    rec_label = None  # Press the same key again to stop
                 else:
-                    # new label (or switching label) = new segment
+                    # Start a new segment for this label
                     seg_n += 1
                     segment = f"{SESSION}_{seg_n:03d}"
                     rec_label, rec_start, rec_n = new, time.time(), 0

@@ -1,117 +1,151 @@
-# std libs: cli args, csv logging, os stuff, popups, threads, timing
+﻿# Basic Python imports for options, files, popups, and timing
 import argparse
 import csv
+import json
 import os
 import platform
+import random
 import subprocess
 import threading
 import time
 import warnings
 
-import cv2  # opencv = webcam + drawing on the frame
-import numpy as np  # np for the smoothing + calib avg
-from classifier import RuleClassifier, load_trained_classifier, select_best_deep_model  # classifier helpers
-from features import FEATURES, extract_features  # feat names + fn that makes the 14 numbers
+import cv2  # Webcam and drawing
+import numpy as np  # Smoothing and numbers
+from classifier import RuleClassifier, load_trained_classifier, select_best_deep_model
+from features import FEATURES, extract_features
 
-# Silence MediaPipe / TFLite / protobuf error logging.
-# silence the noisy mediapipe/tf logs (setdefault = dont override if already set)
+# Try to keep MediaPipe and TensorFlow logs quiet
+# Hide noisy MediaPipe and TensorFlow messages
 os.environ.setdefault("GLOG_minloglevel", "2")
 os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "3")
-# hide the protobuf GetPrototype warning spam
+# Hide repeated Protocol Buffers warnings
 warnings.filterwarnings("ignore", message=r".*GetPrototype.*")
 warnings.filterwarnings("ignore", category=UserWarning, module=r"google\.protobuf.*")
 try:
-    # mute absl logs too. try/except because absl might not be installed
+    # Lower Abseil logs if it is installed
     import absl.logging as _absl
     _absl.set_verbosity(_absl.ERROR)
     _absl._warn_preinit_stderr = 0
 except Exception:
     pass
 
-# imported AFTER the log stuff on purpose, else the env vars dont work
+# Import MediaPipe after setting up the logs
 import mediapipe as mp
 
-# window title (also used later to chk if the user closed the window)
+# Window title used when checking if the app was closed
 WIN = "PostureGuard"
-# session id = start time. saved w/ every row so you can group by session later
+# Session ID based on the start time
 SESSION = time.strftime("%Y%m%d-%H%M%S")
-# keyboard key -> label for collect mode
+# Map keys to labels for collection mode
 LABEL_KEYS = {ord("g"): "good", ord("s"): "slouching", ord("f"): "forward_head", ord("u"): "uneven_shoulders"}
-# popup text for each bad posture type
+# Popup text for bad postures
 MESSAGES = {
     "slouching": "You're slouching. Sit back and lift your chest.",
     "forward_head": "Your head is drifting forward. Tuck your chin gently.",
     "uneven_shoulders": "You're leaning or your shoulders are uneven. Sit level.",
 }
-# labels that count as fine -> no alert timer
+# Labels that are fine, so no alert timer
 NEUTRAL = ("good", "upright", "no_person", "calibrating", "collecting")
-# landmark ids to draw (face + shoulders + arms, no legs)
+# Landmarks for the face, shoulders, and arms
 UPPER = [0, 2, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
-# pairs of landmark ids that get a line between them (skeleton)
+# Pairs of landmarks used for skeleton lines
 LINKS = [(11, 12), (11, 13), (13, 15), (12, 14), (14, 16), (7, 8), (2, 5), (9, 10), (7, 11), (8, 12)]
 
 
-# does the actual popup. 1st try plyer, else fallbacks below
+ALERT_DIR = os.path.join("assets", "alerts")
+_last_pick = {}  # Track the last alert used for each label
+
+
+def pick_alert(label):
+    """Random spoken variation for this label -> (text, wav_path), or (None, None)."""
+    try:
+        with open(os.path.join(ALERT_DIR, "alerts.json"), encoding="utf-8") as f:
+            options = json.load(f).get(label, [])
+    except (OSError, ValueError):
+        return None, None
+    if not options:
+        return None, None
+    fresh = [o for o in options if o["file"] != _last_pick.get(label)] or options
+    pick = random.choice(fresh)
+    _last_pick[label] = pick["file"]
+    return pick["text"], os.path.abspath(os.path.join(ALERT_DIR, pick["file"]))
+
+
+def play_alert_sound(path):
+    if not path or not os.path.isfile(path):
+        return  # No sound file, so stay silent
+    system = platform.system()
+    if system == "Windows":
+        import winsound
+        winsound.PlaySound(path, winsound.SND_FILENAME)  # Only block the alert thread
+    elif system == "Darwin":
+        subprocess.run(["afplay", path])
+    else:
+        subprocess.run(["aplay", "-q", path])
+
+
+# Show a desktop notification
 def _notify(title, msg, icon):
     try:
-        # imported in here so the app still runs if plyer isnt installed
+        # Import here so missing Plyer does not break the app
         from plyer import notification
-        # args for plyer
+        # Set up notification arguments
         kw = dict(title=title, message=msg, app_name="PostureGuard", timeout=8)
         if icon:
-            # only add the icon if we found the file
+            # Add an icon if the file exists
             kw["app_icon"] = icon
         notification.notify(**kw)
-    # plyer broke / missing -> fallback
+    # Fall back if Plyer is missing or fails
     except Exception:
-        # mac -> osascript popup
+        # Use AppleScript on Mac
         if platform.system() == "Darwin":
             subprocess.run(["osascript", "-e", f'display notification "{msg}" with title "{title}"'])
         else:
-            # anything else just prints to the console
+            # Print on systems without a popup fallback
             print(f"[NOTIFY] {title}: {msg}")
 
-
-# wrapper: print + send popup on a bg thread so the cam loop doesnt freeze
-def notify(title, msg, icon=None):
+# Print and send alerts on background threads
+def notify(title, msg, icon=None, wav=None):
     print(f"[ALERT] {msg}")
-    # daemon=True so it wont block exit
     threading.Thread(target=_notify, args=(title, msg, icon), daemon=True).start()
+    if wav:
+        threading.Thread(target=play_alert_sound, args=(wav,), daemon=True).start()
 
 
-# append 1 row (14 feats + label + session) to the csv
+# Add one data row to the CSV
 def log_sample(path, feats, label):
-    # make the folder if missing ('or .' covers a bare filename)
+    # Make the folder if needed
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    # header only needed if the file is brand new
+    # Add a header only for a new file
     new = not os.path.exists(path)
-    # 'a' = append, dont wipe old data
+    # Append, do not overwrite old data
     with open(path, "a", newline="") as f:
         w = csv.writer(f)
         if new:
-            # header row
+            # Write the header
             w.writerow(FEATURES + ["label", "session"])
-        # data row (floats so no numpy types in the csv)
+        # Write the numbers and label
         w.writerow([*map(float, feats), label, SESSION])
 
 
-# draws the skeleton on the preview
+# Draw the skeleton
 def draw_upper(frame, lm, w, h):
-    # landmark (0-1 normalised) -> pixel coords
+    # Convert landmark positions to pixels
     pt = lambda i: (int(lm[i].x * w), int(lm[i].y * h))
-    # only draw pts mediapipe is >50% sure about
+    # Draw landmarks with over 50 percent visibility
     ok = lambda i: lm[i].visibility > 0.5
-    # lines 1st so the dots end up on top
+    # Draw lines first, then dots
     for a, b in LINKS:
         if ok(a) and ok(b):
             cv2.line(frame, pt(a), pt(b), (180, 190, 86), 2, cv2.LINE_AA)
-    # then the teal dots
+    # Draw the dots
     for i in UPPER:
         if ok(i):
             cv2.circle(frame, pt(i), 4, (112, 213, 165), -1, cv2.LINE_AA)
 
 
-# draws a translucent rounded card on the camera preview
+# Draw a see-through rounded card
 def draw_panel(frame, box, color=(19, 34, 31), alpha=0.82, radius=12):
     x1, y1, x2, y2 = box
     overlay = frame.copy()
@@ -123,8 +157,8 @@ def draw_panel(frame, box, color=(19, 34, 31), alpha=0.82, radius=12):
     cv2.addWeighted(overlay, alpha, frame, 1 - alpha, 0, frame)
 
 
-# draws the status cards and controls over the live camera preview
-def draw_hud(frame, canvas, label, bad_since, now, model_name, votes, rec_label, rec_n):
+# Draw the status cards over the camera preview
+def draw_hud(frame, canvas, label, bad_since, now, model_name, votes, rec_label, rec_n, show_ml_label=False):
     h, w = frame.shape[:2]
     green = (112, 213, 165)
     amber = (86, 190, 239)
@@ -138,7 +172,7 @@ def draw_hud(frame, canvas, label, bad_since, now, model_name, votes, rec_label,
             font=("Segoe UI", size, weight), tags="hud",
         )
 
-    # top bar: app name on the left, processing mode on the right
+    # Draw the app name and mode at the top
     draw_panel(frame, (12, 12, w - 12, 68), alpha=0.84, radius=13)
     cv2.circle(frame, (34, 39), 7, green, -1, cv2.LINE_AA)
     cv2.circle(frame, (34, 39), 11, (73, 100, 91), 1, cv2.LINE_AA)
@@ -154,7 +188,7 @@ def draw_hud(frame, canvas, label, bad_since, now, model_name, votes, rec_label,
     draw_panel(frame, (mode_x, 27, w - 26, 53), color=(39, 61, 54), alpha=0.95, radius=9)
     text(mode, mode_x + 10, 40, "#a5d570", 10, True)
 
-    # status card: show a clear, calm summary instead of large warning text
+    # Show the posture status
     status_text = {
         "good": "LOOKING GOOD",
         "no_person": "STEP INTO VIEW",
@@ -176,10 +210,12 @@ def draw_hud(frame, canvas, label, bad_since, now, model_name, votes, rec_label,
     accent_hex = "#a5d570" if accent == green else "#efbe56" if accent == amber else "#ef7768"
     text(status_text, 44, 107, "#f4f7f1", 13, True)
     text(detail[:35], 28, 139, "#babfb1", 10)
+    if show_ml_label and label not in ("no_person", "calibrating"):
+        text(f"{label.upper().replace('_', ' ')}", 28, 158, accent_hex, 9, True)
     if bad_since:
         text(f"{now - bad_since:.0f}s", 253, 107, accent_hex, 11, True)
 
-    # model votes stay visible, but are grouped into a compact card
+    # Display model votes
     if votes and w >= 520:
         visible_votes = list(votes.items())[:4]
         card_height = 30 + 18 * len(visible_votes)
@@ -188,10 +224,10 @@ def draw_hud(frame, canvas, label, bad_since, now, model_name, votes, rec_label,
         for i, (name, vote) in enumerate(visible_votes):
             text(f"{str(name)[:13]}  {str(vote)[:8]}", w - 176, 119 + 18 * i, "#f4f7f1", 10)
 
-    # footer: recording state and the original keyboard shortcuts
+    # Show recording state and shortcuts
     draw_panel(frame, (12, h - 54, w - 12, h - 12), alpha=0.84, radius=11)
     if rec_label:
-        # red REC indicator while recording
+        # Red recording indicator
         cv2.circle(frame, (31, h - 33), 4, red, -1, cv2.LINE_AA)
         text(f"REC  {rec_label.upper()}  ({rec_n})", 44, h - 33, "#f4f7f1", 10, True)
         if w >= 520:
@@ -203,7 +239,7 @@ def draw_hud(frame, canvas, label, bad_since, now, model_name, votes, rec_label,
         text(controls, 32, h - 33, "#babfb1", 10)
 
 
-# maps roboflow style names (what the sklearn model was trained on) to the app's names
+# Map Roboflow labels to app labels
 def normalize_raw_label(label: str) -> str:
     normalized = label.strip().lower().replace("_", " ")
     if normalized in ("looks good", "upright", "good"):
@@ -216,19 +252,19 @@ def normalize_raw_label(label: str) -> str:
 
 
 def main():
-    # cli options
+    # Read command-line options
     ap = argparse.ArgumentParser()
-    # which webcam (0 = default)
+    # Pick the webcam. Zero is the default
     ap.add_argument("--camera", type=int, default=0)
     ap.add_argument("--hold", type=float, default=10, help="seconds of bad posture before the first alert")
     ap.add_argument("--repeat", type=float, default=45, help="seconds between repeat alerts while posture stays bad")
-    # auto selects the deep model with the highest saved validation accuracy
+    # Auto mode picks the best saved deep model
     ap.add_argument("--model", default="auto", help="path, 'auto' for the best deep model, or 'rules'")
     ap.add_argument("--data", default="data/posture_samples.csv")
     ap.add_argument("--icon", default="assets/icon.ico", help="notification icon (.ico on Windows)")
     ap.add_argument("--complexity", type=int, default=0, choices=[0, 1, 2], help="MediaPipe model size")
     ap.add_argument("--collect", action="store_true", help="data-collection mode: no model, no alerts")
-    # headless mode, no window
+    # Skip the preview window if requested
     ap.add_argument("--no-preview", action="store_true")
     a = ap.parse_args()
 
@@ -243,26 +279,26 @@ def main():
         elif not os.path.isfile(model_path):
             ap.error(f"Model file not found: {model_path}")
 
-    # only use the icon if the file is really there
+    # Use the icon only if it exists
     icon = os.path.abspath(a.icon) if os.path.exists(a.icon) else None
-    # open the webcam
+    # Open the webcam
     cap = cv2.VideoCapture(a.camera)
-    # no cam -> bail early
+    # Stop if the camera does not open
     if not cap.isOpened():
         raise SystemExit("Cannot open webcam")
-    # ask for a sharper camera mode when the webcam supports it
+    # Ask for a sharper camera mode
     cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
-    # mediapipe pose model. 0.5 = min confidence for detect + tracking
+    # Set MediaPipe confidence to 50 percent
     pose = mp.solutions.pose.Pose(
         model_complexity=a.complexity,
         min_detection_confidence=0.5,
         min_tracking_confidence=0.5,
     )
-    # collect mode skips classification; otherwise use the selected trained model
+    # Skip classification in collection mode
     use_ml = not a.collect and not rule_mode
     clf = None if a.collect else RuleClassifier() if rule_mode else load_trained_classifier(model_path)
-    # just tells you which mode ur in
+    # Print the selected mode
     if a.collect:
         print("COLLECT MODE: g/s/f/u toggle recording good/slouching/forward_head/uneven_shoulders, space stops.")
     elif auto_score is not None:
@@ -272,11 +308,12 @@ def main():
     else:
         print(f"Using trained model: {model_path}")
 
-    # state vars: smoothed feats, when bad posture started, last alert time, current label
+    # Track features, bad-posture time, alerts, and labels
     smooth, bad_since, last_alert, label = None, None, 0.0, "no_person"
-    # recording state: which label, rows saved, time of last save
+    last_ml_label = None
+    # Track recording label, rows, and save time
     rec_label, rec_n, last_rec = None, 0, 0.0
-    # rule based needs 5s calibration at the start (sit upright). ML mode skips it
+    # Give rule mode 5 seconds to calibrate
     calib, calib_end = [], (time.time() + 5 if clf is not None and not use_ml else 0)
     root = canvas = video_item = None
     photo = None
@@ -295,14 +332,14 @@ def main():
         window_open = False
 
     try:
-        # main loop, 1 iteration = 1 cam frame
+        # Process one camera frame each time
         while True:
-            # grab a frame
+            # Get a frame
             ok, frame = cap.read()
-            # cam died -> stop
+            # Stop if the camera fails
             if not ok:
                 break
-            # frame size, features need it for the pixel maths
+            # Get the frame size
             h, w = frame.shape[:2]
             if not a.no_preview and root is None:
                 import tkinter as tk
@@ -325,61 +362,67 @@ def main():
                 root.protocol("WM_DELETE_WINDOW", close_window)
                 root.update_idletasks()
                 print(f"Camera resolution: {w}x{h}")
-            # mediapipe wants RGB, opencv gives BGR -> convert 1st
+            # Convert OpenCV's BGR frame to RGB
             res = pose.process(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
-            # landmarks, or None if no1 is in frame
+            # Get pose points, or none if nobody is seen
             lms = res.pose_landmarks.landmark if res.pose_landmarks else None
-            # the 14 numbers (None if the key pts arent visible)
+            # Make 14 features if the needed points are visible
             feats = extract_features(lms, w, h) if lms is not None else None
             now = time.time()
 
-            # nobody there -> reset the smoothing too
+            # Reset smoothing if nobody is visible
             if feats is None:
                 label, smooth = "no_person", None
             else:
-                # moving avg (70% old + 30% new) so the label doesnt flicker every frame
+                # Smooth values so labels do not flicker
                 smooth = feats if smooth is None else 0.7 * smooth + 0.3 * feats
-                # collect mode: nothing to predict
+                # Collection mode does not predict posture
                 if clf is None:
                     label = "collecting"
-                # still calibrating -> just stash the frames
+                # Save frames while calibrating
                 elif now < calib_end:
                     calib.append(smooth)
                     label = "calibrating"
                 else:
-                    # calib window just ended -> avg the stashed frames = ur personal 'good' baseline
+                    # Average frames to make a personal good-posture baseline
                     if calib:
                         clf.calibrate(np.mean(calib, axis=0))
                         calib = []
-                    # the actual prediction
+                    # Predict the posture
                     label = clf.predict(smooth)
 
-            # unify names (sklearn model spits out raw folder names)
+            # Change model labels to app labels
             label = normalize_raw_label(label)
+            # Print changed ML predictions so they are easy to see
+            if use_ml and label not in ("no_person", "calibrating") and label != last_ml_label:
+                print(f"ML prediction: {label}")
+                last_ml_label = label
 
-            # fine posture OR recording -> reset all the alert timers
+            # Reset timers for good posture or recording
             if label in NEUTRAL or rec_label:
                 bad_since, last_alert = None, 0.0
             else:
-                # start the bad timer if its not running yet
+                # Start the bad-posture timer
                 bad_since = bad_since or now
-                # alert only if bad for long enough AND not nagged recently
+                # Alert after bad posture lasts long enough
                 if now - bad_since >= a.hold and now - last_alert >= a.repeat:
-                    # popup w/ the msg + how long its been bad
-                    notify("Posture check", f"{MESSAGES.get(label, 'Check your posture.')} ({now - bad_since:.0f}s)",
-                           icon)
-                    # remember when we nagged
+                    # Show a popup and spoken alert
+                    spoken, wav = pick_alert(label)
+                    notify("Posture check",
+                           f"{spoken or MESSAGES.get(label, 'Check your posture.')} ({now - bad_since:.0f}s)",
+                           icon, wav=wav)
+                    # Save the alert time
                     last_alert = now
 
-            # recording: save a row ~every 0.3s (every frame = too samey)
+            # Save samples roughly every 0.3 seconds
             if rec_label and smooth is not None and now - last_rec >= 0.3:
                 log_sample(a.data, smooth, rec_label)
                 rec_n += 1
                 last_rec = now
 
-            # 255 = 'no key' default (headless mode never reads keys)
+            # Use 255 for no key press
             key = 255
-            # all of this is just drawing the preview window
+            # Update the preview
             if not a.no_preview:
                 if lms is not None:
                     draw_upper(frame, lms, w, h)
@@ -388,11 +431,11 @@ def main():
                 if (display_w, display_h) != (w, h):
                     interpolation = cv2.INTER_AREA if display_w < w or display_h < h else cv2.INTER_LINEAR
                     frame = cv2.resize(frame, (display_w, display_h), interpolation=interpolation)
-                # status text and panels are drawn over the video in the Tk canvas
+                # Draw text and panels over the video
                 mode = "COLLECT MODE" if a.collect else "TRAINED MODEL" if use_ml else "RULE BASED"
                 draw_hud(frame, canvas, label, bad_since, now, mode,
-                         getattr(clf, "last_votes", {}), rec_label, rec_n)
-                # key hints are shown in the footer bar
+                         getattr(clf, "last_votes", {}), rec_label, rec_n, show_ml_label=use_ml)
+                # Show key hints in the footer
                 rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                 photo = ImageTk.PhotoImage(Image.fromarray(rgb))
                 canvas.itemconfigure(video_item, image=photo)
@@ -400,28 +443,28 @@ def main():
                 root.update_idletasks()
                 root.update()
                 key, pending_key = pending_key, 255
-                # user clicked the X -> quit
+                # Stop when the close button is clicked
                 if not window_open:
                     break
 
-            # q = quit
+            # Q quits
             if key == ord("q"):
                 break
-            # c = redo calibration (rule based only)
+            # C recalibrates rule mode
             if key == ord("c") and clf is not None and not use_ml:
                 calib, calib_end = [], now + 5
                 print("Recalibrating - sit upright...")
-            # space = stop recording
+            # Space stops recording
             if key == 32:
                 rec_label = None
-            # g/s/f/u = start recording that label, press it again to stop
+            # G, S, F, or U starts/stops that label
             elif key in LABEL_KEYS:
                 new = LABEL_KEYS[key]
                 rec_label, rec_n = (None, 0) if rec_label == new else (new, 0)
-    # ctrl+c = quit quietly
+    # Ctrl+C stops the app quietly
     except KeyboardInterrupt:
         pass
-    # always free the cam + close windows, even after a crash
+    # Free the camera and close windows
     finally:
         cap.release()
         cv2.destroyAllWindows()

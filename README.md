@@ -1,38 +1,89 @@
 # PostureGuard
-A Machine learning python app that is able to recognise whether the posture of the user is considered bad or good. 
 
-## Run locally
+PostureGuard is a Python desktop app that uses a webcam to check whether a user's
+posture looks good or bad. It can show a live preview, detect common posture
+issues, and send on-screen alerts.
 
-The webcam and posture model run in the desktop app on your computer. Camera frames are not sent to a browser or online service.
-The live preview uses a Tkinter canvas, with the status text rendered above the video as native desktop text.
+Your webcam frames stay on your computer. They are not sent to a browser or an
+online service.
 
-Create an isolated environment and install the app dependencies:
+## 1. Set up the app
+
+Open PowerShell in the project folder and run:
 
 ```powershell
+# Create a separate Python environment for this project
 py -m venv .venv
+
+# Install the normal app packages
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe -m pip install -r requirements-torch.txt
+
+# Install PyTorch for the deep-learning models
+.\.venv\Scripts\python.exe -m pip install torch torchvision
+```
+
+## 2. Start PostureGuard
+
+```powershell
 .\.venv\Scripts\python.exe app.py
 ```
 
-By default, `app.py` selects the top-level deep-learning checkpoint with the highest saved validation accuracy. Use `--model models/posture.joblib` for the scikit-learn model or `--model rules` for the rule-based classifier.
+The app uses the best saved deep-learning model by default.
 
-## Combine training CSVs
-
-Merge the curated posture data, collected samples, and processed Roboflow data:
+To try another model:
 
 ```powershell
-.\.venv\Scripts\python.exe .\merge_training_data.py
-.\.venv\Scripts\python.exe .\train_deep_model.py --data-dir .\data\combined_training
+# Use the scikit-learn model
+.\.venv\Scripts\python.exe app.py --model models/posture.joblib
+
+# Use the simple rule-based classifier
+.\.venv\Scripts\python.exe app.py --model rules
 ```
 
-Deep training stops after three consecutive epochs without improved validation accuracy and saves the best epoch's weights. Use `--patience` to change that wait.
+Useful options:
 
-The raw session CSVs overlap the curated `posture_clean.csv`; to use the raw sessions instead of that curated file, run:
+- `--camera 0`: choose a different camera number
+- `--hold 10`: wait 10 seconds before the first posture alert
+- `--repeat 45`: wait 45 seconds before repeating an alert
+- `--no-preview`: run without the live video window
+
+## 3. Train the scikit-learn model
+
+To train a model using `data/posture_samples.csv`:
 
 ```powershell
-.\.venv\Scripts\python.exe .\merge_training_data.py --sources raw-sessions samples roboflow
+.\.venv\Scripts\python.exe train_model.py
 ```
 
-References: 
+You can also give it another CSV file:
+
+```powershell
+.\.venv\Scripts\python.exe train_model.py path\to\your-data.csv
+```
+
+## 4. Train the deep-learning models
+
+The deep-learning trainer reads CSV files from `data/data_gatherer/`:
+
+```powershell
+.\.venv\Scripts\python.exe train_deep_model.py --data-dir data\data_gatherer
+```
+
+The trainer will save the best model files in `models/`. Training stops early
+after three rounds without improvement. To change this limit, use `--patience`:
+
+```powershell
+.\.venv\Scripts\python.exe train_deep_model.py --patience 5
+```
+
+## Training data
+
+The project includes the following training data folders:
+
+- `data/posture_samples.csv`: prepared sample data
+- `data/data_gatherer/`: recorded posture sessions
+- `data/posture_correction_v4_processed.csv`: processed Roboflow data
+- `data/posture_correction_v4.v1i.folder/`: original Roboflow data files
+
+Roboflow reference:
 https://universe.roboflow.com/posturecorrection/posture_correction_v4/dataset/1/download

@@ -1,0 +1,68 @@
+{
+  "slouching": [
+    {
+      "file": "slouching_1.wav",
+      "text": "You're slouching. Sit back and lift your chest."
+    },
+    {
+      "file": "slouching_2.wav",
+      "text": "Heads up, your back is rounding. Sit tall."
+    },
+    {
+      "file": "slouching_3.wav",
+      "text": "Time for a posture reset. Roll your shoulders back and lift your chest."
+    },
+    {
+      "file": "slouching_4.wav",
+      "text": "You're starting to slump. Sit back in your chair and straighten up."
+    },
+    {
+      "file": "slouching_5.wav",
+      "text": "Gentle reminder: open your chest and lengthen your spine."
+    }
+  ],
+  "forward_head": [
+    {
+      "file": "forward_head_1.wav",
+      "text": "Your head is drifting forward. Tuck your chin gently."
+    },
+    {
+      "file": "forward_head_2.wav",
+      "text": "Your head is creeping forward. Draw your chin back."
+    },
+    {
+      "file": "forward_head_3.wav",
+      "text": "Easy on the neck. Bring your head back over your shoulders."
+    },
+    {
+      "file": "forward_head_4.wav",
+      "text": "Looks like you're leaning toward the screen. Tuck your chin and sit back."
+    },
+    {
+      "file": "forward_head_5.wav",
+      "text": "Neck check. Slide your head back until your ears line up with your shoulders."
+    }
+  ],
+  "uneven_shoulders": [
+    {
+      "file": "uneven_shoulders_1.wav",
+      "text": "You're leaning or your shoulders are uneven. Sit level."
+    },
+    {
+      "file": "uneven_shoulders_2.wav",
+      "text": "Your shoulders are uneven. Level them out."
+    },
+    {
+      "file": "uneven_shoulders_3.wav",
+      "text": "You're tilting to one side. Sit evenly on both hips."
+    },
+    {
+      "file": "uneven_shoulders_4.wav",
+      "text": "One shoulder is higher than the other. Relax both down and back."
+    },
+    {
+      "file": "uneven_shoulders_5.wav",
+      "text": "Looks like you're leaning. Center yourself and sit level."
+    }
+  ]
+}
